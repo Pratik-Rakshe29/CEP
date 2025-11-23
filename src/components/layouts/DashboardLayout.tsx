@@ -17,6 +17,7 @@ const DashboardLayout = ({ children }: DashboardLayoutProps) => {
     { icon: LayoutDashboard, label: "Dashboard", path: "/dashboard" },
     { icon: Users, label: "Clubs", path: "/clubs" },
     { icon: Calendar, label: "Events", path: "/events" },
+    { icon: BookOpen, label: "Faculty", path: "/faculty" },
     { icon: User, label: "Profile", path: "/profile" },
   ];
 

@@ -13,8 +13,40 @@ import {
   QueryConstraint,
   WriteBatch,
   writeBatch,
+  arrayUnion,
+  increment,
 } from "firebase/firestore";
 import { db } from "./firebase";
+
+// ==================== DIAGNOSTIC HELPER ====================
+export const diagnosticService = {
+  async testFirebaseConnection(): Promise<{ connected: boolean; message: string }> {
+    try {
+      console.log("Testing Firebase connection...");
+      // Try to read a non-existent doc (fast, no permissions issues)
+      const testRef = doc(db, "test", "connection-check");
+      await getDoc(testRef);
+      console.log("Firebase connection: OK");
+      return { connected: true, message: "Firebase is connected" };
+    } catch (error) {
+      console.error("Firebase connection error:", error);
+      return { connected: false, message: String(error) };
+    }
+  },
+
+  async testClubRequestsCollection(): Promise<{ accessible: boolean; count: number; message: string }> {
+    try {
+      console.log("Testing clubRequests collection access...");
+      const q = query(collection(db, "clubRequests"), limit(1));
+      const snapshot = await getDocs(q);
+      console.log("clubRequests collection: accessible, docs:", snapshot.size);
+      return { accessible: true, count: snapshot.size, message: "Collection is accessible" };
+    } catch (error) {
+      console.error("clubRequests collection error:", error);
+      return { accessible: false, count: 0, message: String(error) };
+    }
+  },
+};
 
 // ==================== USER SERVICE ====================
 
@@ -28,6 +60,16 @@ export interface User {
   avatar?: string;
   joinedClubs: string[];
   registeredEvents: string[];
+  // Role-based access
+  role: "student" | "faculty" | "admin";
+  department?: string;
+  // Faculty-specific fields
+  facultyDetails?: {
+    title: string; // Professor, Associate Professor, etc.
+    specialization: string[];
+    supervisedClubs: string[];
+    approvingAuthority: boolean;
+  };
   // Profile Management Fields
   headline?: string;
   location?: string;
@@ -55,6 +97,59 @@ export interface User {
   };
   createdAt: Date;
   updatedAt: Date;
+}
+
+// ==================== COMMUNITY CREATION REQUEST ====================
+
+export interface CommunityRequest {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  facultyId: string;
+  communityName: string;
+  category: string;
+  description: string;
+  mission?: string;
+  proposedMembers?: string[];
+  status: "pending" | "under_review" | "approved" | "declined";
+  createdAt: Date;
+  reviewedAt?: Date;
+  reviewedBy?: string;
+  declineReason?: string;
+  feedback?: string;
+}
+
+// ==================== MEMBER APPLICATION ====================
+
+export interface MemberApplication {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentDepartment: string;
+  clubId: string;
+  clubName: string;
+  status: "pending" | "approved" | "declined";
+  appliedAt: Date;
+  reviewedAt?: Date;
+  reviewedBy?: string; // Club head ID
+  declineReason?: string;
+  studentBio?: string;
+  studentSkills?: string[];
+}
+
+// ==================== APPROVAL LOG ====================
+
+export interface ApprovalLog {
+  id: string;
+  type: "community_creation" | "member_application";
+  requestId: string;
+  approvedBy: string;
+  approverName: string;
+  action: "approved" | "declined";
+  timestamp: Date;
+  notes?: string;
 }
 
 export const userService = {
@@ -257,6 +352,281 @@ export const profileService = {
   },
 };
 
+// ==================== FACULTY SERVICE ====================
+
+export const communityRequestService = {
+  // Create community creation request
+  async createRequest(data: Omit<CommunityRequest, "id" | "createdAt">) {
+    try {
+      const docRef = doc(collection(db, "communityRequests"));
+      await setDoc(docRef, {
+        ...data,
+        createdAt: new Date(),
+      });
+      return docRef.id;
+    } catch (error) {
+      console.error("Error creating community request:", error);
+      throw error;
+    }
+  },
+
+  // Get pending requests for faculty
+  async getPendingRequests(facultyId: string): Promise<CommunityRequest[]> {
+    try {
+      const q = query(
+        collection(db, "communityRequests"),
+        where("facultyId", "==", facultyId),
+        where("status", "==", "pending"),
+        orderBy("createdAt", "desc")
+      );
+      const snapshot = await getDocs(q);
+      return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() } as CommunityRequest));
+    } catch (error) {
+      console.error("Error getting pending requests:", error);
+      throw error;
+    }
+  },
+
+  // Get all requests (pending, approved, declined) for faculty
+  async getAllRequests(facultyId: string): Promise<CommunityRequest[]> {
+    try {
+      const q = query(
+        collection(db, "communityRequests"),
+        where("facultyId", "==", facultyId),
+        orderBy("createdAt", "desc")
+      );
+      const snapshot = await getDocs(q);
+      return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() } as CommunityRequest));
+    } catch (error) {
+      console.error("Error getting all requests:", error);
+      throw error;
+    }
+  },
+
+  // Approve community request
+  async approveRequest(requestId: string, facultyId: string, facultyName: string) {
+    try {
+      // Read the request to get community details
+      const reqSnap = await getDoc(doc(db, "communityRequests", requestId));
+      if (!reqSnap.exists()) throw new Error("Request not found");
+      const req = reqSnap.data() as CommunityRequest;
+
+      // Create the club based on request
+      const clubId = await (async () => {
+        const clubData = {
+          name: req.communityName,
+          category: req.category,
+          description: req.description,
+          mission: req.mission || "",
+          image: "",
+          members: [] as string[],
+          leadership: { president: facultyId },
+          tags: [] as string[],
+          status: "Open" as const,
+          email: req.studentEmail || "",
+          memberCount: 0,
+        };
+
+        return await (async () => {
+          try {
+            return await clubService.createClub(clubData as any);
+          } catch (err) {
+            const newDocRef = doc(collection(db, "clubs"));
+            await setDoc(newDocRef, {
+              ...clubData,
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            });
+            return newDocRef.id;
+          }
+        })();
+      })();
+
+      // Update the community request to approved and link created club
+      await updateDoc(doc(db, "communityRequests", requestId), {
+        status: "approved",
+        reviewedBy: facultyId,
+        reviewedAt: new Date(),
+        linkedClubId: clubId,
+      });
+
+      // Add club to faculty record (faculty collection)
+      try {
+        await updateDoc(doc(db, "faculty", facultyId), {
+          managedClubs: arrayUnion(clubId),
+          updatedAt: new Date(),
+        });
+      } catch (err) {
+        console.warn("Could not update faculty collection managedClubs:", err);
+      }
+
+      // Also add to users collection's nested facultyDetails.supervisedClubs if present
+      try {
+        const userSnap = await getDoc(doc(db, "users", facultyId));
+        if (userSnap.exists()) {
+          await updateDoc(doc(db, "users", facultyId), {
+            ["facultyDetails.supervisedClubs"]: arrayUnion(clubId),
+            updatedAt: new Date(),
+          } as any);
+        }
+      } catch (err) {
+        console.warn("Could not update users collection supervisedClubs:", err);
+      }
+
+      // Log approval
+      await setDoc(doc(collection(db, "approvalLogs")), {
+        type: "community_creation",
+        requestId,
+        approvedBy: facultyId,
+        approverName: facultyName,
+        action: "approved",
+        timestamp: new Date(),
+        notes: `Created club ${clubId}`,
+      } as ApprovalLog);
+    } catch (error) {
+      console.error("Error approving request:", error);
+      throw error;
+    }
+  },
+
+  // Decline community request
+  async declineRequest(requestId: string, facultyId: string, facultyName: string, reason: string) {
+    try {
+      await updateDoc(doc(db, "communityRequests", requestId), {
+        status: "declined",
+        reviewedBy: facultyId,
+        reviewedAt: new Date(),
+        declineReason: reason,
+      });
+
+      // Log decline
+      await setDoc(doc(collection(db, "approvalLogs")), {
+        type: "community_creation",
+        requestId,
+        approvedBy: facultyId,
+        approverName: facultyName,
+        action: "declined",
+        timestamp: new Date(),
+        notes: reason,
+      } as ApprovalLog);
+    } catch (error) {
+      console.error("Error declining request:", error);
+      throw error;
+    }
+  },
+};
+
+export const memberApplicationService = {
+  // Create member application
+  async createApplication(data: Omit<MemberApplication, "id" | "appliedAt">) {
+    try {
+      const docRef = doc(collection(db, "memberApplications"));
+      await setDoc(docRef, {
+        ...data,
+        appliedAt: new Date(),
+      });
+      return docRef.id;
+    } catch (error) {
+      console.error("Error creating member application:", error);
+      throw error;
+    }
+  },
+
+  // Get pending applications for club head
+  async getPendingApplications(clubId: string): Promise<MemberApplication[]> {
+    try {
+      const q = query(
+        collection(db, "memberApplications"),
+        where("clubId", "==", clubId),
+        where("status", "==", "pending"),
+        orderBy("appliedAt", "desc")
+      );
+      const snapshot = await getDocs(q);
+      return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() } as MemberApplication));
+    } catch (error) {
+      console.error("Error getting pending applications:", error);
+      throw error;
+    }
+  },
+
+  // Get all applications for club head
+  async getAllApplications(clubId: string): Promise<MemberApplication[]> {
+    try {
+      const q = query(
+        collection(db, "memberApplications"),
+        where("clubId", "==", clubId),
+        orderBy("appliedAt", "desc")
+      );
+      const snapshot = await getDocs(q);
+      return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() } as MemberApplication));
+    } catch (error) {
+      console.error("Error getting all applications:", error);
+      throw error;
+    }
+  },
+
+  // Approve application
+  async approveApplication(appId: string, clubHeadId: string, clubHeadName: string) {
+    try {
+      const appSnap = await getDoc(doc(db, "memberApplications", appId));
+      if (!appSnap.exists()) throw new Error("Application not found");
+
+      const app = appSnap.data() as MemberApplication;
+
+      await updateDoc(doc(db, "memberApplications", appId), {
+        status: "approved",
+        reviewedBy: clubHeadId,
+        reviewedAt: new Date(),
+      });
+
+      // Add student to club members
+      await updateDoc(doc(db, "clubs", app.clubId), {
+        members: arrayUnion(app.studentId),
+        memberCount: increment(1),
+      });
+
+      // Log approval
+      await setDoc(doc(collection(db, "approvalLogs")), {
+        type: "member_application",
+        requestId: appId,
+        approvedBy: clubHeadId,
+        approverName: clubHeadName,
+        action: "approved",
+        timestamp: new Date(),
+      } as ApprovalLog);
+    } catch (error) {
+      console.error("Error approving application:", error);
+      throw error;
+    }
+  },
+
+  // Decline application
+  async declineApplication(appId: string, clubHeadId: string, clubHeadName: string, reason: string) {
+    try {
+      await updateDoc(doc(db, "memberApplications", appId), {
+        status: "declined",
+        reviewedBy: clubHeadId,
+        reviewedAt: new Date(),
+        declineReason: reason,
+      });
+
+      // Log decline
+      await setDoc(doc(collection(db, "approvalLogs")), {
+        type: "member_application",
+        requestId: appId,
+        approvedBy: clubHeadId,
+        approverName: clubHeadName,
+        action: "declined",
+        timestamp: new Date(),
+        notes: reason,
+      } as ApprovalLog);
+    } catch (error) {
+      console.error("Error declining application:", error);
+      throw error;
+    }
+  },
+};
+
 // ==================== CLUBS SERVICE ====================
 
 export interface Club {
@@ -318,12 +688,18 @@ export const clubService = {
 
   async getAllClubs(): Promise<Club[]> {
     try {
-      const q = query(collection(db, "clubs"), orderBy("memberCount", "desc"));
+      console.log("Fetching all clubs from Firestore...");
+      const q = query(collection(db, "clubs"));
       const querySnapshot = await getDocs(q);
-      return querySnapshot.docs.map((doc) => ({
+      console.log(`Found ${querySnapshot.docs.length} clubs`);
+      
+      const clubs = querySnapshot.docs.map((doc) => ({
         id: doc.id,
         ...doc.data(),
       })) as Club[];
+      
+      // Sort by memberCount in memory (no index required)
+      return clubs.sort((a, b) => (b.memberCount || 0) - (a.memberCount || 0));
     } catch (error) {
       console.error("Error getting all clubs:", error);
       throw error;
@@ -334,14 +710,17 @@ export const clubService = {
     try {
       const q = query(
         collection(db, "clubs"),
-        where("category", "==", category),
-        orderBy("memberCount", "desc")
+        where("category", "==", category)
       );
       const querySnapshot = await getDocs(q);
-      return querySnapshot.docs.map((doc) => ({
+      
+      const clubs = querySnapshot.docs.map((doc) => ({
         id: doc.id,
         ...doc.data(),
       })) as Club[];
+      
+      // Sort by memberCount in memory
+      return clubs.sort((a, b) => (b.memberCount || 0) - (a.memberCount || 0));
     } catch (error) {
       console.error("Error getting clubs by category:", error);
       throw error;
@@ -699,16 +1078,26 @@ export const clubRequestService = {
 
   async getFacultyRequests(facultyId: string): Promise<ClubRequest[]> {
     try {
+      console.log("Querying clubRequests for facultyId:", facultyId);
+      // First try without orderBy to see if it's an index issue
       const q = query(
         collection(db, "clubRequests"),
-        where("facultyId", "==", facultyId),
-        orderBy("requestedAt", "desc")
+        where("facultyId", "==", facultyId)
       );
       const querySnapshot = await getDocs(q);
-      return querySnapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as ClubRequest[];
+      console.log("Query returned", querySnapshot.docs.length, "documents");
+      
+      // Sort in memory to avoid index requirement
+      return querySnapshot.docs
+        .map((doc) => ({
+          id: doc.id,
+          ...doc.data(),
+        }))
+        .sort((a, b) => {
+          const aTime = a.requestedAt instanceof Date ? a.requestedAt.getTime() : 0;
+          const bTime = b.requestedAt instanceof Date ? b.requestedAt.getTime() : 0;
+          return bTime - aTime; // descending
+        }) as ClubRequest[];
     } catch (error) {
       console.error("Error getting faculty requests:", error);
       throw error;
@@ -735,17 +1124,26 @@ export const clubRequestService = {
 
   async getPendingRequests(facultyId: string): Promise<ClubRequest[]> {
     try {
+      console.log("Querying pending clubRequests for facultyId:", facultyId);
       const q = query(
         collection(db, "clubRequests"),
         where("facultyId", "==", facultyId),
-        where("status", "==", "Pending"),
-        orderBy("requestedAt", "asc")
+        where("status", "==", "Pending")
       );
       const querySnapshot = await getDocs(q);
-      return querySnapshot.docs.map((doc) => ({
-        id: doc.id,
-        ...doc.data(),
-      })) as ClubRequest[];
+      console.log("Query returned", querySnapshot.docs.length, "pending documents");
+      
+      // Sort in memory to avoid index requirement
+      return querySnapshot.docs
+        .map((doc) => ({
+          id: doc.id,
+          ...doc.data(),
+        }))
+        .sort((a, b) => {
+          const aTime = a.requestedAt instanceof Date ? a.requestedAt.getTime() : 0;
+          const bTime = b.requestedAt instanceof Date ? b.requestedAt.getTime() : 0;
+          return aTime - bTime; // ascending
+        }) as ClubRequest[];
     } catch (error) {
       console.error("Error getting pending requests:", error);
       throw error;
@@ -754,19 +1152,69 @@ export const clubRequestService = {
 
   async approveRequest(requestId: string, clubId: string, facultyId: string) {
     try {
+      // Get the request to access club details
+      const reqSnap = await getDoc(doc(db, "clubRequests", requestId));
+      if (!reqSnap.exists()) throw new Error("Request not found");
+      const req = reqSnap.data() as ClubRequest;
+
+      // Check if club already exists; if not, create it
+      let actualClubId = clubId;
+      const existingClub = await getDoc(doc(db, "clubs", clubId));
+      if (!existingClub.exists()) {
+        // Create the club based on the request
+        const newClubId = await clubService.createClub({
+          name: req.clubName,
+          category: req.category,
+          description: req.description,
+          mission: req.mission || "",
+          image: "",
+          members: [req.studentId], // Add the requesting student as initial member
+          leadership: { president: facultyId },
+          tags: req.tags || [],
+          status: "Open",
+          email: req.studentEmail || "",
+          memberCount: 1,
+        });
+        actualClubId = newClubId;
+      } else {
+        // Update existing club with faculty leadership
+        await updateDoc(doc(db, "clubs", clubId), {
+          leadership: {
+            president: facultyId,
+          },
+          updatedAt: new Date(),
+        });
+      }
+
+      // Update the club request to mark as approved
       await updateDoc(doc(db, "clubRequests", requestId), {
         status: "Approved",
         reviewedAt: new Date(),
         updatedAt: new Date(),
       });
 
-      // Update club with faculty assignment
-      await updateDoc(doc(db, "clubs", clubId), {
-        leadership: {
-          president: facultyId,
-        },
-        updatedAt: new Date(),
-      });
+      // Add club to faculty's managedClubs
+      try {
+        await updateDoc(doc(db, "faculty", facultyId), {
+          managedClubs: arrayUnion(actualClubId),
+          updatedAt: new Date(),
+        });
+      } catch (err) {
+        console.warn("Could not update faculty collection managedClubs:", err);
+      }
+
+      // Also try to update users collection if faculty is stored there
+      try {
+        const userSnap = await getDoc(doc(db, "users", facultyId));
+        if (userSnap.exists()) {
+          await updateDoc(doc(db, "users", facultyId), {
+            ["facultyDetails.supervisedClubs"]: arrayUnion(actualClubId),
+            updatedAt: new Date(),
+          } as any);
+        }
+      } catch (err) {
+        console.warn("Could not update users collection supervisedClubs:", err);
+      }
     } catch (error) {
       console.error("Error approving request:", error);
       throw error;

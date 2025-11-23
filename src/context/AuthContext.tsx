@@ -8,7 +8,8 @@ import {
   setPersistence,
   browserLocalPersistence,
 } from "firebase/auth";
-import { auth } from "@/config/firebase";
+import { auth, db } from "@/config/firebase";
+import { doc, getDoc, onSnapshot } from "firebase/firestore";
 import { userService, User, facultyService, Faculty } from "@/config/firestore";
 
 interface AuthContextType {
@@ -17,9 +18,10 @@ interface AuthContextType {
   facultyData: Faculty | null;
   userType: "student" | "faculty" | null;
   loading: boolean;
-  signup: (email: string, password: string, userData: Omit<User, "id" | "createdAt" | "updatedAt">) => Promise<string>;
+  signup: (email: string, password: string, userData: (Omit<User, "id" | "createdAt" | "updatedAt"> & { role?: "student" }) | Omit<Faculty, "id" | "createdAt" | "updatedAt">) => Promise<string>;
   login: (email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
+  refreshUserData: () => Promise<void>;
   error: string | null;
 }
 
@@ -54,51 +56,142 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
 
   // Subscribe to auth state
   useEffect(() => {
+    // Keep a reference to the real-time profile unsubscribe so we can cleanup
+    let profileUnsubscribe: null | (() => void) = null;
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      // Clean up any previous profile listener
+      if (profileUnsubscribe) {
+        try {
+          profileUnsubscribe();
+        } catch (e) {
+          // ignore
+        }
+        profileUnsubscribe = null;
+      }
+
       setCurrentUser(user);
       if (user) {
+        setLoading(true);
         try {
-          // Try to fetch as student first
-          const userDoc = await userService.getUser(user.uid);
-          if (userDoc) {
-            setUserData(userDoc);
-            setFacultyData(null);
-            setUserType("student");
+          // Decide which collection holds the profile, then attach a snapshot listener
+          const userRef = doc(db, "users", user.uid);
+          const userSnap = await getDoc(userRef);
+          if (userSnap.exists()) {
+            // Attach realtime listener to users/{uid}
+            profileUnsubscribe = onSnapshot(userRef, (snap) => {
+              if (snap.exists()) {
+                const data = { id: snap.id, ...snap.data() } as User;
+                setUserData(data);
+                setFacultyData(null);
+                setUserType("student");
+              } else {
+                setUserData(null);
+              }
+              setLoading(false);
+            }, (err) => {
+              console.error("User snapshot error:", err);
+            });
           } else {
-            // Try to fetch as faculty
-            const facultyDoc = await facultyService.getFaculty(user.uid);
-            if (facultyDoc) {
-              setFacultyData(facultyDoc);
+            // Try faculty collection
+            const facultyRef = doc(db, "faculty", user.uid);
+            const facultySnap = await getDoc(facultyRef);
+            if (facultySnap.exists()) {
+              profileUnsubscribe = onSnapshot(facultyRef, (snap) => {
+                if (snap.exists()) {
+                  const data = { id: snap.id, ...snap.data() } as Faculty;
+                  setFacultyData(data);
+                  setUserData(null);
+                  setUserType("faculty");
+                } else {
+                  setFacultyData(null);
+                }
+                setLoading(false);
+              }, (err) => {
+                console.error("Faculty snapshot error:", err);
+              });
+            } else {
+              // No profile found
               setUserData(null);
-              setUserType("faculty");
+              setFacultyData(null);
+              setUserType(null);
+              setLoading(false);
             }
           }
         } catch (err) {
           console.error("Error fetching user data:", err);
           setError("Failed to load user data");
+          setLoading(false);
         }
       } else {
         setUserData(null);
         setFacultyData(null);
         setUserType(null);
+        setLoading(false);
       }
-      setLoading(false);
     });
 
-    return unsubscribe;
+    // cleanup for the outer effect: unsubscribe auth listener and any profile listener
+    return () => {
+      try {
+        unsubscribe();
+      } catch (e) {
+        // ignore
+      }
+      if (profileUnsubscribe) {
+        try {
+          profileUnsubscribe();
+        } catch (e) {
+          // ignore
+        }
+      }
+    };
   }, []);
+
+  // Allow manual refresh of the stored user/faculty profile
+  const refreshUserData = async () => {
+    const user = auth.currentUser;
+    if (!user) return;
+    try {
+      const userDoc = await userService.getUser(user.uid);
+      if (userDoc) {
+        setUserData(userDoc);
+        setFacultyData(null);
+        setUserType("student");
+        return;
+      }
+
+      const facultyDoc = await facultyService.getFaculty(user.uid);
+      if (facultyDoc) {
+        setFacultyData(facultyDoc);
+        setUserData(null);
+        setUserType("faculty");
+        return;
+      }
+    } catch (err) {
+      console.error("Error refreshing user data:", err);
+    }
+  };
 
   const signup = async (
     email: string,
     password: string,
-    userData: Omit<User, "id" | "createdAt" | "updatedAt">
+    userData: (Omit<User, "id" | "createdAt" | "updatedAt"> & { role?: "student" }) | Omit<Faculty, "id" | "createdAt" | "updatedAt">
   ): Promise<string> => {
     try {
       setError(null);
       const { user } = await createUserWithEmailAndPassword(auth, email, password);
       
-      // Create user document in Firestore
-      await userService.createUser(user.uid, userData);
+      // Check if it's a faculty signup by checking for faculty-specific properties
+      if ("specializations" in userData) {
+        // Create faculty document in Firestore
+        const facultyData = userData as Omit<Faculty, "id" | "createdAt" | "updatedAt">;
+        await facultyService.createFaculty(user.uid, facultyData);
+      } else {
+        // Create user document in Firestore
+        const studentData = userData as Omit<User, "id" | "createdAt" | "updatedAt">;
+        await userService.createUser(user.uid, studentData);
+      }
       
       return user.uid;
     } catch (err) {
@@ -142,6 +235,7 @@ export const AuthProvider = ({ children }: AuthProviderProps) => {
     signup,
     login,
     logout,
+    refreshUserData,
     error,
   };
 

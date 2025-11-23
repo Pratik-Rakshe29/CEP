@@ -1,17 +1,17 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useSearchParams, Link, useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Sparkles, Mail, Lock, User, IdCard } from "lucide-react";
+import { Sparkles, Mail, Lock, User, IdCard, BookOpen, GraduationCap } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 
 const Auth = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { signup, login, error: authError } = useAuth();
+  const { signup, login, error: authError, userType, loading } = useAuth();
   
   const defaultTab = searchParams.get("tab") === "register" ? "register" : "signin";
   
@@ -27,8 +27,11 @@ const Auth = () => {
   const [signUpEmail, setSignUpEmail] = useState("");
   const [signUpPassword, setSignUpPassword] = useState("");
   const [signUpConfirm, setSignUpConfirm] = useState("");
+  const [signUpRole, setSignUpRole] = useState<"student" | "faculty">("student");
   const [signUpLoading, setSignUpLoading] = useState(false);
   const [signUpError, setSignUpError] = useState("");
+  const [signUpDepartment, setSignUpDepartment] = useState("");
+  const [signUpDesignation, setSignUpDesignation] = useState("");
 
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -43,13 +46,21 @@ const Auth = () => {
       }
       
       await login(signInEmail, signInPassword);
-      navigate("/dashboard");
+      // Don't navigate immediately - let the auth state update and determine user role
+      // The ProtectedRoute will handle the redirect based on userType
     } catch (err) {
       setSignInError(err instanceof Error ? err.message : "Login failed");
-    } finally {
       setSignInLoading(false);
     }
   };
+
+  // Navigate after login is complete and userType is determined
+  useEffect(() => {
+    if (!loading && userType && !signInLoading) {
+      const redirectPath = userType === "faculty" ? "/faculty-portal" : "/dashboard";
+      navigate(redirectPath, { replace: true });
+    }
+  }, [userType, loading, signInLoading, navigate]);
 
   const handleSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,6 +70,12 @@ const Auth = () => {
     try {
       if (!signUpName || !signUpId || !signUpEmail || !signUpPassword || !signUpConfirm) {
         setSignUpError("Please fill in all fields");
+        setSignUpLoading(false);
+        return;
+      }
+
+      if (signUpRole === "faculty" && (!signUpDepartment || !signUpDesignation)) {
+        setSignUpError("Please fill in department and designation");
         setSignUpLoading(false);
         return;
       }
@@ -75,16 +92,30 @@ const Auth = () => {
         return;
       }
       
-      await signup(signUpEmail, signUpPassword, {
-        name: signUpName,
-        email: signUpEmail,
-        studentId: signUpId,
-        university: "State University",
-        joinedClubs: [],
-        registeredEvents: [],
-      });
+      if (signUpRole === "student") {
+        await signup(signUpEmail, signUpPassword, {
+          name: signUpName,
+          email: signUpEmail,
+          studentId: signUpId,
+          university: "State University",
+          joinedClubs: [],
+          registeredEvents: [],
+          role: "student",
+        });
+      } else {
+        // Faculty signup
+        await signup(signUpEmail, signUpPassword, {
+          name: signUpName,
+          email: signUpEmail,
+          department: signUpDepartment,
+          designation: signUpDesignation,
+          specializations: [],
+          managedClubs: [],
+          role: "faculty",
+        });
+      }
       
-      navigate("/dashboard");
+      navigate(signUpRole === "student" ? "/dashboard" : "/faculty-portal");
     } catch (err) {
       setSignUpError(err instanceof Error ? err.message : "Signup failed");
     } finally {
@@ -179,6 +210,40 @@ const Auth = () => {
                       {signUpError}
                     </div>
                   )}
+                  
+                  {/* Role Selection */}
+                  <div className="space-y-2">
+                    <Label>I am a:</Label>
+                    <div className="grid grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setSignUpRole("student")}
+                        className={`p-3 rounded-lg border-2 transition-all ${
+                          signUpRole === "student"
+                            ? "border-primary bg-primary/10"
+                            : "border-border hover:border-primary/50"
+                        }`}
+                        disabled={signUpLoading}
+                      >
+                        <GraduationCap className="h-5 w-5 mx-auto mb-2" />
+                        <p className="font-medium text-sm">Student</p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSignUpRole("faculty")}
+                        className={`p-3 rounded-lg border-2 transition-all ${
+                          signUpRole === "faculty"
+                            ? "border-primary bg-primary/10"
+                            : "border-border hover:border-primary/50"
+                        }`}
+                        disabled={signUpLoading}
+                      >
+                        <BookOpen className="h-5 w-5 mx-auto mb-2" />
+                        <p className="font-medium text-sm">Faculty</p>
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="space-y-2">
                     <Label htmlFor="register-name">Full Name</Label>
                     <div className="relative">
@@ -194,12 +259,12 @@ const Auth = () => {
                     </div>
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="register-id">Student ID</Label>
+                    <Label htmlFor="register-id">{signUpRole === "faculty" ? "Faculty ID" : "Student ID"}</Label>
                     <div className="relative">
                       <IdCard className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
                       <Input
                         id="register-id"
-                        placeholder="STU123456"
+                        placeholder={signUpRole === "faculty" ? "FAC123456" : "STU123456"}
                         className="pl-10"
                         value={signUpId}
                         onChange={(e) => setSignUpId(e.target.value)}
@@ -222,6 +287,33 @@ const Auth = () => {
                       />
                     </div>
                   </div>
+
+                  {/* Faculty-Only Fields */}
+                  {signUpRole === "faculty" && (
+                    <>
+                      <div className="space-y-2">
+                        <Label htmlFor="register-department">Department</Label>
+                        <Input
+                          id="register-department"
+                          placeholder="e.g., Computer Science"
+                          value={signUpDepartment}
+                          onChange={(e) => setSignUpDepartment(e.target.value)}
+                          disabled={signUpLoading}
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="register-designation">Designation</Label>
+                        <Input
+                          id="register-designation"
+                          placeholder="e.g., Professor, Associate Professor"
+                          value={signUpDesignation}
+                          onChange={(e) => setSignUpDesignation(e.target.value)}
+                          disabled={signUpLoading}
+                        />
+                      </div>
+                    </>
+                  )}
+
                   <div className="space-y-2">
                     <Label htmlFor="register-password">Password</Label>
                     <div className="relative">

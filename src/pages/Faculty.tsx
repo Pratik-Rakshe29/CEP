@@ -153,12 +153,22 @@ const Faculty = () => {
     const fetchFaculty = async () => {
       try {
         setLoading(true);
+        setError("");
         const facultyData = await facultyService.getAllFaculty();
-        setFaculty(facultyData);
-        setFilteredFaculty(facultyData);
+        if (facultyData && facultyData.length > 0) {
+          setFaculty(facultyData);
+          setFilteredFaculty(facultyData);
+        } else {
+          // No faculty data in Firebase, use sample data
+          setFaculty(SAMPLE_FACULTY);
+          setFilteredFaculty(SAMPLE_FACULTY);
+        }
       } catch (err) {
-        console.error("Error fetching faculty:", err);
-        setError("Failed to load faculty members");
+        console.error("Error fetching faculty from Firebase:", err);
+        // Fall back to sample data on error
+        setFaculty(SAMPLE_FACULTY);
+        setFilteredFaculty(SAMPLE_FACULTY);
+        setError("Using sample faculty data (Firebase unavailable)");
       } finally {
         setLoading(false);
       }
@@ -242,8 +252,8 @@ const Faculty = () => {
         </div>
 
         {error && (
-          <Card className="border-red-500/50 bg-red-50 dark:bg-red-950/20">
-            <CardContent className="p-6 text-center text-red-600">{error}</CardContent>
+          <Card className="border-amber-500/50 bg-amber-50 dark:bg-amber-950/20">
+            <CardContent className="p-6 text-center text-amber-600">{error}</CardContent>
           </Card>
         )}
 

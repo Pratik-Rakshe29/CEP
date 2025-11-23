@@ -1,0 +1,191 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ==================== HELPER FUNCTIONS ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isStudent(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    
+    function isFaculty(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+    
+    function isAdmin() {
+      return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+    
+    function getUserRole() {
+      let userDoc = get(/databases/$(database)/documents/users/$(request.auth.uid));
+      return userDoc.data.role;
+    }
+    
+    function isClubLeader(clubId) {
+      let club = get(/databases/$(database)/documents/clubs/$(clubId));
+      return isSignedIn() && club.data.leadership.president == request.auth.uid;
+    }
+    
+    function isClubMember(clubId) {
+      let club = get(/databases/$(database)/documents/clubs/$(clubId));
+      return isSignedIn() && (club.data.leadership.president == request.auth.uid || 
+                             request.auth.uid in club.data.members);
+    }
+    
+    // ==================== USERS COLLECTION ====================
+    match /users/{userId} {
+      // Read: Users can read their own profile, public profiles visible to all
+      allow read: if isSignedIn() && (isStudent(userId) || 
+                                      resource.data.get('role', '') != 'admin');
+      
+      // Create: Only during signup via Auth (handled by backend)
+      allow create: if isSignedIn() && isStudent(userId) && 
+                       request.resource.data.role in ['student', 'faculty'];
+      
+      // Update: Users can update their own profile
+      allow update: if isStudent(userId);
+      
+      // Delete: Users cannot delete accounts via Firestore (should use auth)
+      allow delete: if false;
+    }
+    
+    // ==================== FACULTY COLLECTION ====================
+    match /faculty/{facultyId} {
+      // Read: Faculty can read their own profile, students can see public info
+      allow read: if isSignedIn() && (isFaculty(facultyId) || 
+                                      getUserRole() == 'student');
+      
+      // Create: Only during faculty signup
+      allow create: if isFaculty(facultyId) && 
+                       request.resource.data.role == 'faculty';
+      
+      // Update: Faculty can update their own profile
+      allow update: if isFaculty(facultyId);
+      
+      // Delete: Faculty cannot delete accounts via Firestore
+      allow delete: if false;
+    }
+    
+    // ==================== CLUBS COLLECTION ====================
+    match /clubs/{clubId} {
+      // Read: All signed-in users can view club details
+      allow read: if isSignedIn();
+      
+      // Create: Students can create clubs
+      allow create: if isSignedIn() && getUserRole() == 'student' &&
+                       request.resource.data.leadership.president == request.auth.uid;
+      
+      // Update: Only club leaders can update club info
+      allow update: if isClubLeader(clubId);
+      
+      // Delete: Only admin can delete clubs
+      allow delete: if isAdmin();
+    }
+    
+    // ==================== CLUB REQUESTS COLLECTION ====================
+    match /clubRequests/{requestId} {
+      // Read: Students can read their own requests, faculty can read assigned requests
+      allow read: if isSignedIn() && (
+        resource.data.studentId == request.auth.uid ||
+        resource.data.facultyId == request.auth.uid ||
+        isAdmin()
+      );
+      
+      // Create: Students can submit club requests
+      allow create: if isSignedIn() && 
+                       request.resource.data.studentId == request.auth.uid &&
+                       getUserRole() == 'student';
+      
+      // Update: Faculty can approve/decline, admins can override
+      allow update: if isSignedIn() && (
+        resource.data.facultyId == request.auth.uid ||
+        isAdmin()
+      );
+      
+      // Delete: Only admin can delete requests
+      allow delete: if isAdmin();
+    }
+    
+    // ==================== COMMUNITY REQUESTS COLLECTION ====================
+    match /communityRequests/{requestId} {
+      // Read: Students can read their own, faculty can read assigned
+      allow read: if isSignedIn() && (
+        resource.data.studentId == request.auth.uid ||
+        resource.data.facultyId == request.auth.uid ||
+        isAdmin()
+      );
+      
+      // Create: Students can create requests
+      allow create: if isSignedIn() && 
+                       request.resource.data.studentId == request.auth.uid &&
+                       getUserRole() == 'student';
+      
+      // Update: Faculty can review, admins can override
+      allow update: if isSignedIn() && (
+        resource.data.facultyId == request.auth.uid ||
+        isAdmin()
+      );
+      
+      // Delete: Only admin
+      allow delete: if isAdmin();
+    }
+    
+    // ==================== EVENTS COLLECTION ====================
+    match /events/{eventId} {
+      // Read: All signed-in users can view events
+      allow read: if isSignedIn();
+      
+      // Create: Club leaders can create events for their club
+      allow create: if isClubLeader(request.resource.data.clubId);
+      
+      // Update: Only the club leader can update events
+      allow update: if isClubLeader(resource.data.clubId);
+      
+      // Delete: Only club leader or admin can delete
+      allow delete: if isClubLeader(resource.data.clubId) || isAdmin();
+    }
+    
+    // ==================== MEMBER APPLICATIONS COLLECTION ====================
+    match /memberApplications/{appId} {
+      // Read: Applicant, club leaders, and admin
+      allow read: if isSignedIn() && (
+        resource.data.studentId == request.auth.uid ||
+        isClubLeader(resource.data.clubId) ||
+        isAdmin()
+      );
+      
+      // Create: Students can apply to clubs
+      allow create: if isSignedIn() && 
+                       request.resource.data.studentId == request.auth.uid &&
+                       getUserRole() == 'student';
+      
+      // Update: Club leaders can approve/decline
+      allow update: if isClubLeader(resource.data.clubId);
+      
+      // Delete: Admin only
+      allow delete: if isAdmin();
+    }
+    
+    // ==================== APPROVAL LOGS COLLECTION ====================
+    match /approvalLogs/{logId} {
+      // Read: Admin and those involved in the approval
+      allow read: if isAdmin() || 
+                     request.auth.uid == resource.data.approvedBy;
+      
+      // Create: Backend/service only (should use backend deployment rules)
+      allow create: if false;
+      
+      // Update/Delete: Admin only
+      allow update, delete: if isAdmin();
+    }
+    
+    // ==================== DEFAULT DENY ALL ====================
+    // Any collection not explicitly defined is denied by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

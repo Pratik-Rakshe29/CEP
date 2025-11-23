@@ -30,12 +30,18 @@ const Clubs = () => {
     const fetchClubs = async () => {
       try {
         setLoading(true);
+        console.log("Loading all clubs...");
         const clubsData = await clubService.getAllClubs();
+        console.log("Clubs loaded successfully:", clubsData);
         setClubs(clubsData);
         setFilteredClubs(clubsData);
+        if (clubsData.length === 0) {
+          console.warn("No clubs found in database");
+        }
       } catch (err) {
         console.error("Error fetching clubs:", err);
-        setError("Failed to load clubs");
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        setError(`Failed to load clubs: ${errorMsg}`);
       } finally {
         setLoading(false);
       }

@@ -3,14 +3,15 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
-import { Users, Calendar, Mail, Globe, Instagram, Twitter, ArrowLeft, Loader } from "lucide-react";
-import { Link, useParams } from "react-router-dom";
+import { Users, Calendar, Mail, Globe, Instagram, Twitter, ArrowLeft, Loader, Plus } from "lucide-react";
+import { Link, useParams, useNavigate } from "react-router-dom";
 import DashboardLayout from "@/components/layouts/DashboardLayout";
 import { clubService, eventService, Club, Event } from "@/config/firestore";
 import { useAuth } from "@/context/AuthContext";
 
 const ClubProfile = () => {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { currentUser } = useAuth();
   const [clubData, setClubData] = useState<Club | null>(null);
   const [events, setEvents] = useState<Event[]>([]);
@@ -18,15 +19,26 @@ const ClubProfile = () => {
   const [error, setError] = useState("");
   const [joining, setJoining] = useState(false);
 
+  // Check if current user is the club president/leader
+  const isClubLeader = currentUser && clubData && (
+    clubData.leadership?.president === currentUser.uid ||
+    clubData.members?.includes(currentUser.uid)
+  );
+
   useEffect(() => {
     const fetchClubData = async () => {
       try {
         setLoading(true);
-        if (!id) return;
+        console.log("Fetching club with ID:", id);
+        if (!id) {
+          setError("No club ID provided");
+          return;
+        }
         
         const club = await clubService.getClub(id);
+        console.log("Club fetched:", club);
         if (!club) {
-          setError("Club not found");
+          setError("Club not found in database");
           return;
         }
         
@@ -34,10 +46,12 @@ const ClubProfile = () => {
         
         // Fetch club events
         const clubEvents = await eventService.getEventsByClub(id);
+        console.log("Events fetched:", clubEvents);
         setEvents(clubEvents);
       } catch (err) {
         console.error("Error fetching club data:", err);
-        setError("Failed to load club details");
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        setError(`Failed to load club details: ${errorMsg}`);
       } finally {
         setLoading(false);
       }
@@ -167,6 +181,15 @@ const ClubProfile = () => {
           </TabsContent>
 
           <TabsContent value="events" className="space-y-3 md:space-y-4 mt-6">
+            {isClubLeader && (
+              <Button
+                onClick={() => navigate(`/events/create?clubId=${clubData?.id}`)}
+                className="gap-2 gradient-primary shadow-glow"
+              >
+                <Plus className="h-4 w-4" />
+                Create Event
+              </Button>
+            )}
             {events.length > 0 ? (
               events.map((event) => (
                 <Card key={event.id} className="border-border/50 hover:shadow-md transition-shadow">
